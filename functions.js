@@ -2,9 +2,10 @@
 const request = require('request');
 const moment = require('moment');
 const fs = require('fs');
-const Booru = require('./booru_custom');
+const Booru = require('booru');
 const { Find, UpdateOne, Aggregate, Count, InsertOne, InsertMany, DeleteMany } = require('./modules/mongo/mongo');
 const archiver = require('archiver');
+const { resolve } = require('path');
 
 
 // console.log(Booru.sites);
@@ -192,7 +193,9 @@ async function getAnimeUrl(text, user, num, extra_options = {}) {
 
     let rating = '';
     let search_site = user.booru ? user.booru : DEFAULT_BOORU;
+
     let url_search = Booru.resolveSite(search_site);
+
     // let seen_list = user.img_seen[search_site] || [];
 
 
@@ -228,11 +231,14 @@ async function getAnimeUrl(text, user, num, extra_options = {}) {
         throw { err: 'NO_MORE_IMAGES_TAG' };
     }
     let arr_images = [];
-
     let normal_exit = false;
     for (let post of posts) {
         if (!post.file_url) continue;
         let imgid = search_site + '_' + post.id;
+        // Check if image already in arr_images
+        if (arr_images.find(img => img.id == imgid)) {
+            continue;
+        }
 
         let splitt = post.file_url.split('.');
         let type = splitt[splitt.length - 1];
@@ -249,20 +255,27 @@ async function getAnimeUrl(text, user, num, extra_options = {}) {
                 url_final = splitt.join('.');
             }
         }
+        if (!url_final) {
+            console.log("___What?____", post);
+        }
 
+
+        let urlSource = "https://" + post.booru.domain + "/index.php?page=post&s=view&id=" + post.id;
+        let source = post.source ? Array.isArray(post.source) ? post.source[0] : post.source : null;
 
         let obj = {
             type: image_type,
             imgid: imgid,
-            photo: url_final
+            photo: url_final,
+            source: source,
         };
 
         if (extra_options.inline) {
             if (!post.previewUrl) {
-                let image_data = post._data.image;
+                let image_data = post.data.image;
                 if (image_data) {
-                    let image_id = post._data.image.split('.')[0];
-                    let folder = post._data.directory;
+                    let image_id = post.data.image.split('.')[0];
+                    let folder = post.data.directory;
                     obj.previewUrl = ('https://' + url_search + '/thumbnails/' + folder + '/thumbnail_' + image_id + '.jpg');
                 }
             } else {
@@ -307,7 +320,13 @@ async function getAnimeUrl(text, user, num, extra_options = {}) {
             // users[id].img_seen[search_site].push(index.name);
 
             let send = already_sent.find(a => a.imgid == index.imgid);
-            results[index.type].push({ type: index.type, media: send ? send.tid : index.photo, already: send ? true : false, imgid: index.imgid });
+            results[index.type].push({
+                type: index.type,
+                media: send && send.tid ? send.tid : index.photo,
+                already: send ? true : false,
+                imgid: index.imgid,
+                caption: (index.source || "")
+            });
 
         }
     }
@@ -329,7 +348,7 @@ function createKeyboard(type, { user, inline } = {}) {
         keyboard = [
             [
                 {
-                    text: 'Clear images sent',
+                    text: 'Reset images sent',
                     callback_data: 'clear'
                 },
                 {
@@ -386,6 +405,7 @@ function createKeyboard(type, { user, inline } = {}) {
         let temp = [];
         for (const i_b in Booru.sites) {
             const b = Booru.sites[i_b];
+            if (!hashBorusWorking[i_b]) { continue; }
             temp.push(b.aliases[b.aliases.length - 1]);
             if (temp.length == 2) {
                 keyboard.push(temp);
@@ -472,6 +492,12 @@ async function sendImage(bot, user, text, num, retry = 0) {
 
     UpdateOne('users', { id: user.id }, { $set: { last_text: text || null } });
 
+    if (user.booru && !checkIfValidBooru(user.booru)) {
+        bot.sendMessage(user.id, user.booru + " is not available right now, using " + DEFAULT_BOORU + " instead");
+        user.booru = DEFAULT_BOORU;
+        changeUserValue(user.id, 'booru', DEFAULT_BOORU);
+    }
+
     if (retry >= 3) {
         if (bot) {
             bot.sendMessage(user.id, "Couldn't send files...");
@@ -483,7 +509,7 @@ async function sendImage(bot, user, text, num, retry = 0) {
         console.log(err);
         if (bot) {
             if (err.err == 'NO_MORE_IMAGES') {
-                bot.sendMessage(user.id, 'No more images to show...');
+                bot.sendMessage(user.id, "I can't find any new image for you... \nTry using a different search or reset the images sent in /options");
             } else if (err.err == 'NO_MORE_IMAGES_TAG') {
                 bot.sendMessage(user.id, 'No images found\nNeed \/help searching?');
             } else {
@@ -503,10 +529,11 @@ async function sendImage(bot, user, text, num, retry = 0) {
         console.log('Video got: ', image_to_send.video.length);
     }
 
+    let asyncPromise = null;
     if (gifts_to_send.length) {
         let total_resend = 0;
         // Don't wait for this...
-        (async () => {
+        asyncPromise = (async () => {
             let current = moment().toDate();
             for (let video of gifts_to_send) {
                 try {
@@ -514,20 +541,26 @@ async function sendImage(bot, user, text, num, retry = 0) {
                     InsertOne('image_asked', { imgid: video.imgid, userid: user.id, sent: current, text: text });
                     if (!video.already) {
                         video.tid = sent.video ? sent.video.file_id : sent.animation ? sent.animation.file_id : null;
-                        if (video.tid) InsertOne('image_data', { imgid: video.imgid, tid: video.tid });
+                        if (video.tid) UpdateOne('image_data', { imgid: video.imgid }, { $set: { imgid: video.imgid, tid: video.tid } }, { upsert: true });
                     }
 
                 } catch (err) {
                     console.log('Error in: ', video.imgid);
-                    total_resend++;
+                    await bot.sendMessage(user.id, video.caption || video.media).then(() => {
+                        InsertOne('image_asked', { imgid: video.imgid, userid: user.id, sent: current, text: text });
+                    }).catch(err => {
+                        console.log("Error sending image2:", err.message);
+                        total_resend++;
+                    });
                     console.log("Total_resuend:", total_resend);
                 }
             }
+            console.log("Incrementing in", num - total_resend);
             UpdateOne('users', { id: user.id }, { $inc: { img_asked: (num - total_resend) } });
             // users[id].img_asked += (num - total_resend);
             if (total_resend) {
                 if (num == total_resend) { retry++; } else { retry = 1; }
-                sendImage(bot, user, text, total_resend, retry);
+                await sendImage(bot, user, text, total_resend, retry);
             }
         })();
     }
@@ -539,8 +572,11 @@ async function sendImage(bot, user, text, num, retry = 0) {
         UpdateOne('users', { id: user.id }, { $inc: { img_asked: (num - number_no_send) } });
         if (number_no_send) {
             if (num == number_no_send) { retry++; } else { retry = 1; }
-            sendImage(bot, user, text, number_no_send, retry);
+            await sendImage(bot, user, text, number_no_send, retry);
         }
+    }
+    if (asyncPromise) {
+        await asyncPromise;
     }
 }
 
@@ -551,7 +587,6 @@ async function sendImage(bot, user, text, num, retry = 0) {
  * @param {*} pics_to_send 
  */
 async function trySendPictures(id, bot, pics_to_send, text) {
-    console.log('id: ', id);
     let number_to_try_again = 0;
     let bad_pics = [];
     let pic_temp = [];
@@ -568,25 +603,62 @@ async function trySendPictures(id, bot, pics_to_send, text) {
                 console.log("Sending", pics_to_send.length);
                 try {
                     if (pics_to_send.length == 1) {
-                        let sent = await bot.sendPhoto(id, pics_to_send[0].media, {});
+                        let buff = pics_to_send[0].media;
+                        if (!pics_to_send[0].already) {
+                            buff = getImageBuffer(pics_to_send[0].media).on('error', (err) => {
+                                console.log("Error downloading image");
+                            });
+                        }
+                        // let sent = await bot.sendPhoto(id, pics_to_send[0].media, {});
+                        let sent = await bot.sendPhoto(id, buff, {
+                            caption: pics_to_send[0].caption,
+                        });
                         if (!pics_to_send[0].already) pics_to_send[0].tid = sent.photo[sent.photo.length - 1].file_id;
                         results.push(pics_to_send[0]);
                     } else {
-                        while (pics_to_send.length) {
-                            let send = [];
-                            if (pics_to_send.length > 10) {
-                                send = pics_to_send.slice(0, 10);
-                            } else {
-                                send = pics_to_send;
-                            }
-                            let sent = await bot.sendMediaGroup(id, send, {});
-                            for (let i = 0; i < sent.length; i++) {
-                                if (!send[i].already) send[i].tid = sent[i].photo[sent[i].photo.length - 1].file_id;
-                                results.push(send[i]);
-                            }
-                            pics_to_send.splice(0, send.length);
-                            if (pics_to_send.length > 0) {
-                                console.log("Sending", pics_to_send.length, 'remaining');
+                        let bufferPromise = [];
+                        for (let pic of pics_to_send) {
+                            // let bufferedImages = [];
+                            // bufferPromise.push(
+                            //     new Promise((resolve) => {
+                            //         let buff = getImageBuffer(pic.media)
+                            //             .on('error', (err) => {
+                            //                 console.log("Error downloading image");
+                            //                 pic_temp.push(pic);
+                            //                 pics_to_send.splice(pics_to_send.indexOf(pic), 1);
+                            //             });
+                            //         if (buff) {
+                            //             bufferedImages.push({
+                            //                 type: pic.type,
+                            //                 media: buff,
+                            //                 already: pic.already,
+                            //                 imgid: pic.imgid
+                            //             });
+                            //         }
+                            //         resolve();
+                            //     })
+                            // );
+                            // console.log("Waiting for buffers...");
+                            // await Promise.all(bufferPromise);
+                            // console.log("Done!");
+
+                            while (pics_to_send.length) {
+                                let send = [];
+                                if (pics_to_send.length > 10) {
+                                    send = pics_to_send.slice(0, 10);
+                                } else {
+                                    send = pics_to_send;
+                                }
+                                // let sent = await bot.sendMediaGroup(id, bufferedImages, {});
+                                let sent = await bot.sendMediaGroup(id, send, {});
+                                for (let i = 0; i < sent.length; i++) {
+                                    if (!send[i].already) send[i].tid = sent[i].photo[sent[i].photo.length - 1].file_id;
+                                    results.push(send[i]);
+                                }
+                                pics_to_send.splice(0, send.length);
+                                if (pics_to_send.length > 0) {
+                                    console.log("Sending", pics_to_send.length, 'remaining');
+                                }
                             }
                         }
                     }
@@ -606,16 +678,27 @@ async function trySendPictures(id, bot, pics_to_send, text) {
                 let bp = pic_temp.pop();
                 console.log("Found the bad pic:", bp);
                 bad_pics.push(bp);
-                let buff = getImageBuffer(bp.media).on('error', (err) => {
-                    console.log("Error downloading image");
-                });
+                let buff = bp.media;
+                if (!bp.already) {
+                    buff = getImageBuffer(bp.media).on('error', (err) => {
+                        console.log("Error downloading image");
+                    });
+                }
                 all_promises.push(
-                    bot.sendPhoto(id, buff).then((sent) => {
+                    bot.sendPhoto(id, buff, {
+                        caption: bp.caption
+                    }).then((sent) => {
                         if (!bp.already) bp.tid = sent.photo[sent.photo.length - 1].file_id;
                         results.push(bp);
                     }).catch((err) => {
-                        console.log("Error sending image");
-                        number_to_try_again++;
+                        console.log("Error sending image1:", err.message);
+                        // number_to_try_again++;
+                        return bot.sendMessage(id, bp.caption || bp.media).then(() => {
+                            results.push(bp);
+                        }).catch(err => {
+                            console.log("Error sending image2:", err.message);
+                            number_to_try_again++;
+                        });
                     })
                 );
 
@@ -643,7 +726,10 @@ async function trySendPictures(id, bot, pics_to_send, text) {
         InsertMany('image_asked', results.map(a => { return { imgid: a.imgid, userid: id, sent: current, text }; }));
         results = results.filter(a => a.already ? false : true);
         if (results.length) {
-            InsertMany('image_data', results.map(a => { return { imgid: a.imgid, tid: a.tid }; }));
+            for (let r of results) {
+                if (r.already) continue;
+                UpdateOne('image_data', { imgid: r.imgid }, { $set: { imgid: r.imgid, tid: r.tid } }, { upsert: true });
+            }
         }
     }
 
@@ -669,7 +755,7 @@ async function packMeSome(bot, text, user, num) {
     let promises = [];
     let names = [];
     let rn = moment().format('YYYY_MM_DD_HH_mm_ss');
-    let main_path = __dirname + '/../zips/images_' + rn + '/';
+    let main_path = __dirname + './zips/images_' + rn + '/';
     if (!fs.existsSync(main_path)) {
         fs.mkdirSync(main_path, { recursive: true });
     }
@@ -689,7 +775,7 @@ async function packMeSome(bot, text, user, num) {
     await Promise.all(promises);
 
     console.log("Creating zip");
-    let out = __dirname + '/../zips/' + rn + '.zip';
+    let out = __dirname + './zips/' + rn + '.zip';
     const stream = fs.createWriteStream(out);
     const archive = archiver('zip', { zlib: { level: 9 } });
     archive.directory(main_path)
@@ -707,6 +793,52 @@ async function packMeSome(bot, text, user, num) {
     archive.finalize();
 }
 
+let hashBorusWorking = {};
+for (let b in Booru.sites) {
+    hashBorusWorking[b] = true;
+}
+async function checkAvailableBoorus() {
+    let fakeUser = {
+        "id": null,
+        "admin": false,
+        "booru": "gelbooru",
+        "extra": {
+            "type": 3,
+            "video": true
+        },
+        "img_asked": 0,
+        "img_num": 10,
+        "joinedDate": moment("2020-05-29T16:06:49.925Z").toDate(),
+        "lastDate": moment("2020-06-05T10:58:11.577Z").toDate(),
+        "username": "Discord Pluggin"
+    };
+    for (let b in Booru.sites) {
+        try {
+
+            let temp_fakeUser = JSON.parse(JSON.stringify(fakeUser));
+            temp_fakeUser.booru = b;
+            let images = await getAnimeUrl("", temp_fakeUser, 10, { inline: true, no_db: true }).catch(err => {
+                console.log('err: ', err);
+            });
+            if (images && images.photo && images.photo.length) {
+                hashBorusWorking[b] = true;
+            } else {
+                hashBorusWorking[b] = false;
+            }
+        } catch (err) {
+            console.log(err);
+            hashBorusWorking[b] = false;
+
+        }
+    }
+    console.log('hashBorusWorking: ', hashBorusWorking);
+}
+
+function checkIfValidBooru(booru) {
+    let booruName = Booru.resolveSite(booru);
+    return hashBorusWorking[booruName] || hashBorusWorking[booru] || false;
+}
+
 module.exports = {
     checkUser,
     getUser,
@@ -720,5 +852,7 @@ module.exports = {
     getImageBuffer,
     getPosition,
     clearImageSeen,
-    packMeSome
+    packMeSome,
+    checkAvailableBoorus,
+    checkIfValidBooru
 };

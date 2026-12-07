@@ -1,12 +1,14 @@
+process.title = "booruServer";
+
 // Create node express server with cors
 const express = require('express');
 const cors = require('cors');
 const moment = require('moment');
 const { Connect, Find, UpdateOne } = require('./modules/mongo/mongo');
 const func = require('./functions');
-const Booru = require('./booru_custom');
+const Booru = require('booru');
 
-const PORT = 8007;
+const PORT = 8080;
 
 const app = express();
 
@@ -29,7 +31,7 @@ let fakeUser = {
 };
 
 app.get('/', (req, res) => {
-    res.send("Hello World!");
+    res.status(418).send("I'm a bot");
     res.end();
 });
 app.get('/checkBoorus', async (req, res) => {
@@ -62,7 +64,21 @@ app.get('/image', async (req, res) => {
     let images = await func.getAnimeUrl(req.query.q, temp_fakeUser, 10, { inline: true, no_db: true }).catch(err => {
         console.log('err: ', err);
     });
-    res.send(images || { photos: [], videos: [] });
+    if (req.query.board) {
+        let text = "<div>";
+        for (let i of images.photo) {
+            text += "<a href='" + i.source + "'>" + i.source + "<br/>";
+            text += `<img src="${i.photo}"/ style="width:300px"></a><br/>`;
+        }
+        for (let v of images.video) {
+            text += "<a href='" + i.source + "'>" + i.source + "<br/>";
+            text += `<video src="${v.photo}" style="width:300px"  href="${i.photo}" /></a><br/>`;
+        }
+        text += '</div>';
+        res.send(text);
+    } else {
+        res.send(images || { photo: [], video: [] });
+    }
     res.end();
 });
 Connect().then(() => {

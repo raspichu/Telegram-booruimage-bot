@@ -1,3 +1,5 @@
+process.title = "booruBot";
+
 "use strict";
 process.env.NTBA_FIX_319 = 1;
 process.env.NTBA_FIX_350 = 1;
@@ -11,9 +13,19 @@ const fs = require('fs');
 // func.checkEveryFileFolder();
 // func.putWhCookie();
 
+const pendingRequests = {
+
+}
+
 let saved_inline = {};
 console.log("Connecting to mongo");
-Connect().then(() => {
+Connect().then(async () => {
+
+    func.checkAvailableBoorus();
+    setInterval(() => {
+        func.checkAvailableBoorus();
+    }, 1000 * 60 * 60 * 6);
+
     console.log("Connected to mongo");
 
     console.log("Starting telegram Bot");
@@ -40,9 +52,13 @@ Connect().then(() => {
                         { reply_markup: { keyboard: [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['10']] } });
                 }
             } else if (temp[userid].booru_change) {
-                func.changeUserValue(userid, 'booru', msg.text);
-                bot.sendMessage(userid, "Ok, I'll search on " + msg.text + ' from now', { reply_markup: { remove_keyboard: true } });
-                delete temp[userid];
+                if (func.checkIfValidBooru(msg.text)) {
+                    func.changeUserValue(userid, 'booru', msg.text);
+                    bot.sendMessage(userid, "Ok, I'll search on " + msg.text + ' from now', { reply_markup: { remove_keyboard: true } });
+                    delete temp[userid];
+                } else {
+                    bot.sendMessage(userid, 'Please, pick a VALID booru', { reply_markup: { keyboard: func.createKeyboard('booru') } });
+                }
             } else {
                 delete temp[userid];
             }
@@ -60,15 +76,33 @@ Connect().then(() => {
                     bot.sendMessage(userid, func.helpText());
                     break;
                 case '/repeat':
-                    func.sendImage(bot, user, user.last_text || null);
+                    if (pendingRequests[userid]) {
+                        bot.sendMessage(userid, `Calmn down cowboy, I'm still searching for your last request`);
+                        return;
+                    }
+                    console.log("Starting repeat");
+                    pendingRequests[userid] = true;
+                    await func.sendImage(bot, user, user.last_text || null);
+                    console.log("Ending repeat");
                     break;
                 case '/random':
-                    func.sendImage(bot, user, null);
+                    if (pendingRequests[userid]) {
+                        bot.sendMessage(userid, `Calmn down cowboy, I'm still searching for your last request`);
+                        return;
+                    }
+                    pendingRequests[userid] = true;
+                    await func.sendImage(bot, user, null);
                     break;
                 default:
-                    func.sendImage(bot, user, msg.text);
+                    if (pendingRequests[userid]) {
+                        bot.sendMessage(userid, `Calmn down cowboy, I'm still searching for your last request`);
+                        return;
+                    }
+                    pendingRequests[userid] = true;
+                    await func.sendImage(bot, user, msg.text);
                     break;
             }
+            delete pendingRequests[userid];
         }
     });
 
@@ -103,7 +137,12 @@ Connect().then(() => {
 
         } else if (msg.data == 'anime') {
             console.log("Going to get an anime");
-            func.sendImage(bot, user, null);
+            if (pendingRequests[userid]) {
+                bot.sendMessage(userid, `Calmn down cowboy, I'm still searching for your last request`);
+                return;
+            }
+            pendingRequests[userid] = true;
+            await func.sendImage(bot, user, null);
         } else if (msg.data == 'stats') {
             let position = await func.getPosition(user);
             // let users = func.getUser();
@@ -154,8 +193,8 @@ Connect().then(() => {
                     photo_url: a.photo,
                     thumb_url: a.previewUrl,
                     title: a.imgid,
-                    photo_width:500,
-                    photo_height:500,
+                    photo_width: 500,
+                    photo_height: 500,
                 };
             });
             console.log('arr_final: ', msg.query, arr_final);
